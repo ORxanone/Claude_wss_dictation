@@ -627,6 +627,177 @@ function childMain() {
   });
 }
 
+// ---------- fayl transkripsiyası (Dikte provayderi üçün) ----------
+// Canlı ölçmə (2026-12-01): server ~4x real vaxt sürətində emal edir; 8x tempdə
+// göndərmək təhlükəsizdir, tempsiz göndərilən uzun axın TranscriptError verir.
+// 450s-lik bir axın tam işləyib, 4 paralel axın da. Ona görə fayl ≤PIECE_SEC
+// hissələrə bölünür (kəsik sərhədin ən sakit 100ms-inə düşür ki, söz bölünməsin)
+// və hissələr `streams` qədər paralel axınla göndərilir. Nəticə yalnız mətndir:
+// server vaxt nişanı vermir.
+const PCM_RATE_BYTES = 32000;      // 16 kHz s16 mono
+const PIECE_SEC = 300;
+const MIN_PIECE_SEC = 20;
+const CUT_SEARCH_SEC = 20;         // kəsik üçün sərhəddən geriyə axtarış
+const SEND_SPEEDUP = 8;
+const SEND_CHUNK = 3200;           // 100 ms səs
+
+function decodeToPcm(file) {
+  return new Promise((resolve, reject) => {
+    const ff = spawn('ffmpeg', ['-v', 'error', '-nostdin', '-i', file, '-vn',
+      '-ac', '1', '-ar', '16000', '-f', 's16le', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = []; let err = '';
+    ff.stdout.on('data', (d) => out.push(d));
+    ff.stderr.on('data', (d) => { err += d; });
+    ff.once('error', (e) => reject(new Error('ffmpeg işə düşmədi: ' + e.message)));
+    ff.once('close', (code) => code === 0 ? resolve(Buffer.concat(out))
+      : reject(new Error('ffmpeg faylı oxuya bilmədi: ' + err.trim().split('\n').pop())));
+  });
+}
+
+// [buf, ...]; kəsik sərhəddən əvvəlki ən sakit 100ms-də
+// Hissə uzunluğu: səs axınlara bərabər paylanır (canlı diktə də paralel getsin),
+// amma MIN_PIECE_SEC..PIECE_SEC aralığında; kəsik axtarışı hissənin yarısını keçmir.
+function splitPcm(pcm, streams = 1) {
+  const dur = pcm.length / PCM_RATE_BYTES;
+  const pieceSec = Math.min(PIECE_SEC, Math.max(MIN_PIECE_SEC, Math.ceil(dur / streams)));
+  const searchSec = Math.min(CUT_SEARCH_SEC, pieceSec / 2);
+  const piece = pieceSec * PCM_RATE_BYTES, win = SEND_CHUNK;
+  const parts = [];
+  let start = 0;
+  while (pcm.length - start > piece) {
+    const limit = start + piece;
+    let cut = limit, best = Infinity;
+    for (let at = limit - win; at >= limit - searchSec * PCM_RATE_BYTES; at -= win) {
+      const level = rms(pcm.subarray(at, at + win));
+      if (level < best) { best = level; cut = at + win / 2; }
+    }
+    cut -= cut % 2;
+    parts.push(pcm.subarray(start, cut));
+    start = cut;
+  }
+  if (pcm.length > start) parts.push(pcm.subarray(start));
+  return parts;
+}
+
+// Claude Code-un x-config-keyterms başlığı: vergüllə, yalnız ASCII, ≤1024 simvol
+function keytermsHeader(terms) {
+  const seen = new Set(), out = []; let len = 0;
+  for (const raw of terms) {
+    const k = raw.replace(/,/g, ' ').replace(/[^\x20-\x7E]/g, '').replace(/\s+/g, ' ').trim();
+    if (!k || seen.has(k)) continue;
+    const add = k.length + (out.length ? 1 : 0);
+    if (len + add > 1024) break;
+    seen.add(k); out.push(k); len += add;
+  }
+  return out.join(',');
+}
+
+async function streamPcm(pcm, language, keyterms, allowRetry = true) {
+  const token = await ensureAccessToken();
+  const params = new URLSearchParams({
+    encoding: 'linear16', sample_rate: '16000', channels: '1',
+    endpointing_ms: '300', utterance_end_ms: '1000', language,
+    use_conversation_engine: 'true',
+  });
+  const headers = {
+    'Authorization': `Bearer ${token}`, 'User-Agent': userAgent(),
+    'x-app': 'cli', 'anthropic-client-platform': 'Linux',
+  };
+  if (keyterms) headers['x-config-keyterms'] = keyterms;
+  const ws = new WebSocket(`${WS_BASE}?${params}`, { headers, handshakeTimeout: 10000 });
+  try {
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+      ws.once('unexpected-response', (req, res) => {
+        const e = new Error(`WS rədd edildi: HTTP ${res.statusCode}`);
+        e.statusCode = res.statusCode;
+        reject(e);
+      });
+    });
+  } catch (e) {
+    if (e.statusCode === 401 && allowRetry) {
+      await ensureAccessToken(true, token);
+      return streamPcm(pcm, language, keyterms, false);
+    }
+    throw e;
+  }
+
+  const finals = []; let latest = '', failure = null, sender = null;
+  const ka = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'KeepAlive' }));
+  }, KEEPALIVE_MS);
+  const done = new Promise((resolve) => {
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      let m; try { m = JSON.parse(data.toString()); } catch { return; }
+      if (m.type === 'TranscriptInterim' || m.type === 'TranscriptText') {
+        if (m.data) latest = m.data;
+      } else if (m.type === 'TranscriptEndpoint') {
+        if (latest) finals.push(latest);
+        latest = '';
+      } else if (m.type === 'TranscriptError' || m.type === 'error') {
+        failure = new Error(m.description || m.message || m.error_code || 'transkripsiya xətası');
+        try { ws.close(); } catch {}
+      }
+    });
+    ws.on('close', (code) => {
+      if (!failure && code !== 1000) failure = new Error(`bağlantı gözlənilmədən bağlandı (kod ${code})`);
+      resolve();
+    });
+    ws.on('error', () => {});
+  });
+  // server ~4x emal edir; hissə başına bol vaxt, sonra dayandır
+  const guard = setTimeout(() => {
+    failure = failure || new Error('server vaxtında cavab vermədi');
+    try { ws.terminate(); } catch {}
+  }, (pcm.length / PCM_RATE_BYTES) * 1000 / 2 + 60000);
+
+  ws.send(JSON.stringify({ type: 'KeepAlive' }));
+  let off = 0;
+  const tick = () => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (off < pcm.length) {
+      ws.send(pcm.subarray(off, off + SEND_CHUNK)); off += SEND_CHUNK;
+      sender = setTimeout(tick, 100 / SEND_SPEEDUP);
+    } else {
+      ws.send(JSON.stringify({ type: 'CloseStream' }));
+    }
+  };
+  tick();
+  await done;
+  clearTimeout(guard); clearTimeout(sender); clearInterval(ka);
+  if (latest) finals.push(latest);
+  if (failure) throw failure;
+  return finals.join(' ').trim();
+}
+
+async function transcribeFile(file, { streams = 1, language, keyterms = [] } = {}) {
+  const c = cfg();
+  let lang = language || c.language;
+  if (lang === 'az' || lang === 'auto') lang = 'tr'; // az serverdə rədd olunur; tr azərbaycancanı yazır
+  const pcm = await decodeToPcm(file);
+  if (pcm.length < MIN_BYTES) return '';
+  const parts = splitPcm(pcm, streams);
+  const header = keytermsHeader(keyterms);
+  const texts = new Array(parts.length);
+  let next = 0;
+  async function worker() {
+    while (next < parts.length) {
+      const i = next++;
+      try { texts[i] = await streamPcm(parts[i], lang, header); }
+      catch (e) { // bir dəfə yenidən cəhd (server bəzən "connection" xətası verir)
+        console.error(`hissə ${i + 1}/${parts.length}: ${e.message} — yenidən cəhd`);
+        texts[i] = await streamPcm(parts[i], lang, header);
+      }
+      console.error(`hissə ${i + 1}/${parts.length} hazır`);
+    }
+  }
+  const n = Math.max(1, Math.min(streams, parts.length));
+  await Promise.all(Array.from({ length: n }, worker));
+  return texts.filter(Boolean).join(' ');
+}
+
 async function parentMain(cmd, args) {
   switch (cmd) {
     case 'start':
@@ -682,6 +853,27 @@ async function parentMain(cmd, args) {
     case 'check-endpoint':
       process.exitCode = checkEndpoint(args[0]);
       break;
+    case 'transcribe': {
+      // voice-dictate2 transcribe <fayl> [--streams N] [--lang xx] [--keyterms "a,b"]
+      // stdout = yalnız mətn; log/irəliləyiş stderr-ə. Xəta: exit 1 + stderr son sətir.
+      console.log = console.error; // ensureAccessToken log-ları stdout-u çirkləndirməsin
+      const opt = { streams: 1, keyterms: [] };
+      let file = null;
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === '--streams') opt.streams = parseInt(args[++i], 10) || 1;
+        else if (args[i] === '--lang') opt.language = args[++i];
+        else if (args[i] === '--keyterms') opt.keyterms = (args[++i] || '').split(/[,\n]/);
+        else file = args[i];
+      }
+      if (!file) { console.error(`istifadə: ${APP} transcribe <fayl> [--streams N] [--lang xx] [--keyterms "a,b"]`); process.exitCode = 2; break; }
+      try {
+        process.stdout.write(await transcribeFile(file, opt));
+      } catch (e) {
+        console.error('XƏTA: ' + (e.message || e));
+        process.exitCode = 1;
+      }
+      break;
+    }
     case '_child':
       childMain();
       break;
@@ -689,7 +881,7 @@ async function parentMain(cmd, args) {
       listenMain();
       break;
     default:
-      console.log(`istifadə: ${APP} start|stop|toggle|cancel|status|test [san]|check-endpoint [versiya]|listen`);
+      console.log(`istifadə: ${APP} start|stop|toggle|cancel|status|test [san]|check-endpoint [versiya]|transcribe <fayl> [--streams N]|listen`);
   }
 }
 
