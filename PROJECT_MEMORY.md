@@ -218,3 +218,12 @@ systemctl --user status voice-dictate2 voice-dictate2-hotkey
 qdbus6 org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher.RegisteredStatusNotifierItems
 cat ~/.cache/voice-dictate2-paste.log ~/.cache/voice-dictate2-hotkey.log
 ```
+
+## 12. Dikte inteqrasiyası — `transcribe` əmri (2026-12-01)
+
+- `voice-dictate2 transcribe <fayl> [--streams N] [--lang xx] [--keyterms "a,b"]` → stdout = yalnız mətn, log stderr-ə, xəta = exit 1.
+  ffmpeg (audio və ya video) → PCM 16k → hissələr (≤300s; qısa səsdə `dur/streams`, min 20s; kəsik ən sakit 100ms-də) → 8x tempdə axın → N paralel axın.
+- Ölçmələr: server ~4x real vaxt sürətində emal edir; tempsiz göndərilən uzun axın `TranscriptError: connection` verir, 8x tempdə 450s tam işləyir; 4 paralel axın problemsizdir.
+  7.5 dəq video: 1 axın 118s, 4 axın 34s. 66s diktə: 1 axın 19s, 4 axın 10s.
+- Dikte (`~/Documents/Projects/dikte`, branch `claude-stt`): "Claude" provayderi `voice-dictate2 transcribe`-i çağırır; ayarlarda 1/2/4 axın seçilir. Ctrl+Space indi **Dikte**-dədir, voice-dictate2-hotkey servisi söndürülüb (daemon + tray işləyir).
+- Geri qaytarma: `sh ~/dikte-claude-backup-20261201/geri-qaytar.sh` (təfərrüat: `OXU.md`).
