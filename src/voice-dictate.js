@@ -1041,6 +1041,17 @@ function watchClaudeUpdates() {
 }
 
 // ---------- daemon: DBus + tray ----------
+function runHotkeyCommand(which) {
+  const cmd = (cfg().hotkeyCommand || {})[which];
+  if (!Array.isArray(cmd) || !cmd.length) return false;
+  try {
+    const child = spawn(cmd[0], cmd.slice(1), { detached: true, stdio: 'ignore', env: sessionEnv() });
+    child.once('error', (e) => notify('🎙️ Qısayol əmri işləmədi', e.message, true));
+    child.unref();
+  } catch (e) { notify('🎙️ Qısayol əmri işləmədi', e.message, true); }
+  return true;
+}
+
 function listenMain() {
   const dbus = require('dbus-next');
   const { Interface } = dbus.interface;
@@ -1048,8 +1059,10 @@ function listenMain() {
 
   class VoiceDictateIface extends Interface {
     constructor() { super(DBUS_NAME); }
-    Toggle() { parentMain('toggle').catch(() => {}); }
-    Cancel() { parentMain('cancel').catch(() => {}); }
+    // hotkeyCommand: {"toggle":[...], "cancel":[...]} — qısayol başqa proqramı (məs. Dikte)
+    // çağırsın. KWin qısayolu girişsiz dərhal işləyir; yoxdursa öz diktəmiz.
+    Toggle() { if (!runHotkeyCommand('toggle')) parentMain('toggle').catch(() => {}); }
+    Cancel() { if (!runHotkeyCommand('cancel')) parentMain('cancel').catch(() => {}); }
   }
   VoiceDictateIface.configureMembers({
     methods: {
