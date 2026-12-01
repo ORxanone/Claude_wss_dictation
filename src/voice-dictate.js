@@ -27,6 +27,7 @@
 
 const { spawn } = require('child_process');
 const fs = require('fs');
+const crypto = require('crypto');
 const os = require('os');
 const path = require('path');
 const WebSocket = require('ws');
@@ -415,9 +416,11 @@ async function recordAndTranscribe(opts, onChunk, allowRetry = true) {
       await ensureAccessToken(true, token);
       return recordAndTranscribe(opts, onChunk, false);
     }
-    if (conn.backend === 'web' && (e.statusCode === 401 || e.statusCode === 403)) {
-      e.message = 'claude.ai sessionKey köhnəlib və ya rədd olundu — ' +
-        '"voice-dictate2 web-login" ilə yenisini yaz (HTTP ' + e.statusCode + ')';
+    if (conn.backend === 'web' && (e.statusCode === 401 || e.statusCode === 403) && allowRetry) {
+      if (await refreshWebCredFromBrowser())
+        return recordAndTranscribe(opts, onChunk, false);
+      e.message = 'claude.ai sessionKey köhnəlib — brauzerdə claude.ai-a gir və ya ' +
+        '"voice-dictate2 web-login --auto" işlət (HTTP ' + e.statusCode + ')';
     }
     throw e;
   }
@@ -764,9 +767,11 @@ async function streamPcm(pcm, language, keyterms, backend, allowRetry = true) {
       await ensureAccessToken(true, token);
       return streamPcm(pcm, language, keyterms, backend, false);
     }
-    if (conn.backend === 'web' && (e.statusCode === 401 || e.statusCode === 403)) {
-      e.message = 'claude.ai sessionKey köhnəlib və ya rədd olundu — ' +
-        '"voice-dictate2 web-login" ilə yenisini yaz (HTTP ' + e.statusCode + ')';
+    if (conn.backend === 'web' && (e.statusCode === 401 || e.statusCode === 403) && allowRetry) {
+      if (await refreshWebCredFromBrowser())
+        return streamPcm(pcm, language, keyterms, backend, false);
+      e.message = 'claude.ai sessionKey köhnəlib — brauzerdə claude.ai-a gir və ya ' +
+        '"voice-dictate2 web-login --auto" işlət (HTTP ' + e.statusCode + ')';
     }
     throw e;
   }
@@ -846,6 +851,178 @@ async function transcribeFile(file, { streams = 1, language, keyterms = [], back
   return texts.filter(Boolean).join(' ');
 }
 
+// ---------- brauzerdən claude.ai cookie-si (web backend avtomatik) ----------
+// Qısayol: `web-login --auto` Chromium ailəsinin (Chrome/Chromium/Brave/Edge) və
+// Firefox-un cookie bazalarını gəzir, claude.ai sessionKey-i tapır, şifrəsini
+// KWallet/Secret Service açarı ilə açır (PBKDF2+AES-128-CBC, Chromium os_crypt
+// v10/v11 sxemi) və web.json-a yazır. Açar/dəyər heç vaxt çap olunmur.
+// 401/403-də diktə də özü yenidən oxuyur — brauzerdə təzə giriş varsa sönürsən belə.
+const BROWSER_ROOTS = [
+  ['chrome', 'google-chrome'], ['chromium', 'chromium'],
+  ['brave', 'BraveSoftware/Brave-Browser'], ['edge', 'microsoft-edge'],
+];
+let kwalletCache = null;
+
+async function walletPasswords(timeoutMs = 8000) {
+  if (kwalletCache) return kwalletCache;
+  const work = (async () => {
+    const out = [];
+    try { // Secret Service (GNOME / ksecretd)
+      const r = await new Promise((res) => {
+        const p = spawn('secret-tool', ['lookup', 'application', 'chromium'],
+          { stdio: ['ignore', 'pipe', 'ignore'] });
+        let buf = Buffer.alloc(0);
+        p.stdout.on('data', (d) => { buf = Buffer.concat([buf, d]); });
+        p.once('close', (c) => res(c === 0 && buf.length ? buf : null));
+        p.once('error', () => res(null));
+      });
+      if (r) out.push(r);
+    } catch {}
+    try { // KWallet (KDE)
+      const dbus = require('dbus-next');
+      const bus = dbus.sessionBus();
+      const obj = await bus.getProxyObject('org.kde.kwalletd6', '/modules/kwalletd6');
+      const kw = obj.getInterface('org.kde.KWallet');
+      const app = APP;
+      const handle = await kw.open('kdewallet', 0n, app);
+      for (const f of [...new Set(await kw.folderList(handle, app))]) {
+        for (const e of await kw.entryList(handle, f, app)) {
+          if (/Safe Storage/.test(e)) {
+            try { out.push(Buffer.from(await kw.readEntry(handle, f, e, app))); } catch {}
+          }
+        }
+      }
+      await kw.close(handle, false, app).catch(() => {});
+    } catch {}
+    kwalletCache = out;
+    return out;
+  })();
+  return Promise.race([work, new Promise((r) => setTimeout(() => r(kwalletCache || []), timeoutMs))]);
+}
+
+function cookieDbPaths() {
+  const dbs = [];
+  for (const [, root] of BROWSER_ROOTS) {
+    const dir = path.join(HOME, '.config', root);
+    let profiles = [];
+    try { profiles = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isDirectory()).map((d) => d.name); } catch { continue; }
+    if (/Brave/.test(root)) profiles = profiles.filter((p) => /Brave-Browser/.test(p) || !p.includes('/'));
+    for (const prof of profiles) {
+      for (const rel of ['Network/Cookies', 'Cookies']) {
+        const p = path.join(dir, prof, rel);
+        if (fs.existsSync(p)) { dbs.push({ browser: root, profile: prof, db: p, family: 'chromium' }); break; }
+      }
+    }
+  }
+  for (const mozRoot of [path.join(HOME, '.mozilla', 'firefox'),
+    path.join(HOME, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox')]) {
+    try {
+      for (const d of fs.readdirSync(mozRoot, { withFileTypes: true })) {
+        if (!d.isDirectory()) continue;
+        const p = path.join(mozRoot, d.name, 'cookies.sqlite');
+        if (fs.existsSync(p)) dbs.push({ browser: 'firefox', profile: d.name, db: p, family: 'firefox' });
+      }
+    } catch {}
+  }
+  return dbs;
+}
+
+function queryCookies(dbPath, family, names) {
+  const tmp = path.join(os.tmpdir(), `${APP}-cookie-${process.pid}`);
+  for (const suffix of ['', '-journal', '-wal']) {
+    try { if (fs.existsSync(dbPath + suffix)) fs.copyFileSync(dbPath + suffix, tmp + suffix); } catch {}
+  }
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(tmp, { readOnly: true });
+    const inClause = names.map((n) => `'${n}'`).join(',');
+    const hostCol = family === 'firefox' ? 'host' : 'host_key';
+    const table = family === 'firefox' ? 'moz_cookies' : 'cookies';
+    const rows = db.prepare(`select name, value, encrypted_value from ${table} ` +
+      `where ${hostCol} like '%claude.ai' and name in (${inClause})`).all();
+    return rows.map((r) => ({ name: r.name, plain: r.value || '',
+      enc: r.encrypted_value && r.encrypted_value.length ? Buffer.from(r.encrypted_value) : null }));
+  } catch { return []; }
+  finally { for (const suffix of ['', '-journal', '-wal']) { try { fs.unlinkSync(tmp + suffix); } catch {} } }
+}
+
+// Chromium os_crypt: 'v10'/'v11' prefiks + AES-128-CBC(PBKDF2(parol)) → 32 bayt hash + dəyər
+// validate: açılmış dəyərin düzgün şəklini yoxlayır (yanlış açar səssizcə rədd olunur)
+function decryptCookie(enc, passwords, validate) {
+  const prefix = enc.subarray(0, 3).toString('latin1');
+  const iv = Buffer.alloc(16, 0x20);
+  const tryKey = (key) => {
+    try {
+      const d = crypto.createDecipheriv('aes-128-cbc', key, iv);
+      const plain = Buffer.concat([d.update(enc.subarray(3)), d.final()]);
+      const v = plain.subarray(32).toString('utf8');
+      return validate(v) ? v : null;
+    } catch { return null; }
+  };
+  if (prefix === 'v10' || prefix === 'v11') {
+    for (const p of passwords) {
+      const v = tryKey(crypto.pbkdf2Sync(p, 'saltysalt', 1, 16, 'sha1'));
+      if (v) return v;
+    }
+    if (prefix === 'v10') return tryKey(crypto.pbkdf2Sync('peanuts', 'saltysalt', 1, 16, 'sha1'));
+    return null;
+  }
+  const raw = enc.toString('utf8');
+  return validate(raw) ? raw : null;
+}
+
+async function findWebSession() {
+  const passwords = Array.isArray(await walletPasswords()) ? await walletPasswords() : [];
+  const seen = new Set();
+  const found = [];
+  for (const { browser, profile, db, family } of cookieDbPaths()) {
+    if (seen.has(db)) continue;
+    seen.add(db);
+    const validators = {
+      sessionKey: (v) => v.startsWith('sk-ant-sid'),
+      lastActiveOrg: (v) => /^[0-9a-f-]{36}$/.test(v),
+    };
+    for (const c of queryCookies(db, family, Object.keys(validators))) {
+      const validate = validators[c.name];
+      if (!validate) continue;
+      const value = c.enc ? decryptCookie(c.enc, passwords, validate)
+        : (validate(c.plain) ? c.plain : null);
+      if (!value) continue;
+      let hit = found.find((f) => f.browser === browser && f.profile === profile);
+      if (!hit) { hit = { browser, profile, sessionKey: null, org: null }; found.push(hit); }
+      if (c.name === 'sessionKey') hit.sessionKey = value;
+      else hit.org = value;
+    }
+  }
+  // "Default" profili üstün (adı qəribə simvollarda olanlar ən sonda — köhnə surətlər)
+  const score = (f) => (/[^\w .-]/.test(f.profile) ? 2 : f.profile === 'Default' ? 0 : 1);
+  return found.filter((f) => f.sessionKey).sort((a, b) => score(a) - score(b));
+}
+
+function writeWebCred(sessionKey, organizationUuid) {
+  let old = {};
+  try { old = JSON.parse(fs.readFileSync(WEB_CRED_PATH, 'utf8')); } catch {}
+  const json = JSON.stringify({ sessionKey, organizationUuid: organizationUuid || old.organizationUuid }, null, 2);
+  const tmp = WEB_CRED_PATH + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, json, { mode: 0o600 });
+  fs.renameSync(tmp, WEB_CRED_PATH);
+}
+
+// 401/403-də çağırılır: brauzerdə təzə sessionKey varsa yaz və true qaytar
+async function refreshWebCredFromBrowser() {
+  try {
+    const list = await findWebSession();
+    let old = {};
+    try { old = JSON.parse(fs.readFileSync(WEB_CRED_PATH, 'utf8')); } catch {}
+    const hit = list[0];
+    if (!hit || hit.sessionKey === old.sessionKey) return false;
+    writeWebCred(hit.sessionKey, hit.org || old.organizationUuid);
+    log(`sessionKey brauzerdən təzələndi (${hit.browser}/${hit.profile})`);
+    return true;
+  } catch (e) { log('brauzer oxuma xətası: ' + e.message); return false; }
+}
+
 async function parentMain(cmd, args) {
   switch (cmd) {
     case 'start':
@@ -900,6 +1077,17 @@ async function parentMain(cmd, args) {
       break;
     }
     case 'web-login': {
+      if (args[0] === '--auto' || args[0] === '-a') {
+        const list = await findWebSession();
+        if (!list.length) { console.error('heç bir brauzerdə claude.ai girişi tapılmadı — brauzerdə claude.ai-a daxil ol, sonra yenidən cəhd et'); process.exitCode = 1; break; }
+        for (const [i, f] of list.entries())
+          console.error(`  [${i}] ${f.browser} / "${f.profile}" — sessionKey var${f.org ? ', organizationUuid var' : ''}`);
+        const f = list[0];
+        writeWebCred(f.sessionKey, f.org);
+        console.log(`yazıldı: ${WEB_CRED_PATH} (0600) — mənbə: ${f.browser} / "${f.profile}"`);
+        console.log(`keçmək üçün: voice-dictate2 backend web && systemctl --user restart ${APP}`);
+        process.exit(process.exitCode || 0); // asılı KWallet çağırışı çıxışı saxlamasın
+      }
       // sessionKey + organizationUuid-i stdin-dən oxu (əmr tarixçəsinə düşməsin), fayla 0600 yaz.
       // TTY: sətir-sətir soruşur. Pipe: iki sətir gözləyir (sessionKey\norganizationUuid).
       let existing = {}; try { existing = JSON.parse(fs.readFileSync(WEB_CRED_PATH, 'utf8')); } catch {}
