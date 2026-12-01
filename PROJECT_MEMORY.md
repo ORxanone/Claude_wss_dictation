@@ -264,3 +264,9 @@ cat ~/.cache/voice-dictate2-paste.log ~/.cache/voice-dictate2-hotkey.log
   7.5 dəq video: 1 axın 118s, 4 axın 34s. 66s diktə: 1 axın 19s, 4 axın 10s.
 - Dikte (`~/Documents/Projects/dikte`, branch `claude-stt`): "Claude" provayderi `voice-dictate2 transcribe`-i çağırır; ayarlarda 1/2/4 axın seçilir. Ctrl+Space indi **Dikte**-dədir, voice-dictate2-hotkey servisi söndürülüb (daemon + tray işləyir).
 - Geri qaytarma: `sh ~/dikte-claude-backup-20261201/geri-qaytar.sh` (təfərrüat: `OXU.md`).
+
+### §12 əlavə (2026-12-01): brauzerdən avtomatik cookie
+- `voice-dictate2 web-login --auto`: sessionKey + lastActiveOrg birbaşa brauzerdən (KWallet açarı, PBKDF2+AES-128-CBC).
+- 401/403-də diktə avtomatik yenidən oxuyur (refreshWebCredFromBrowser). CLI çıxışı process.exit ilə (asılı KWallet çağırışı saxlamasın).
+- Diqqət: KWallet ilk dəfə icazə pəncərəsi göstərə bilər (bir dəfə Allow).
+- Pulsuz hesabla real test: chromium/Default (Work) → 19s diktə düzgün yazıldı.
