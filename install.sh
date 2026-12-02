@@ -39,6 +39,10 @@ chmod +x "$BIN/voice-dictate2-hotkey-load.sh"
 subst() { sed "s|__NODE__|$NODE|g; s|__SHARE__|$SHARE|g; s|__BIN__|$BIN|g; s|__SHORTCUT__|$SHORTCUT|g" "$1"; }
 
 echo "→ systemd user servisləri"
+# hotkey servisi yalnız ilk quraşdırmada və ya artıq enabled-dirsə yandırılır
+# (qısayol başqa proqrama — məs. Dikte — verilibsə, disable seçimi qorunur)
+HOTKEY=0
+if [ ! -f "$UNITS/voice-dictate2-hotkey.service" ] || systemctl --user -q is-enabled voice-dictate2-hotkey 2>/dev/null; then HOTKEY=1; fi
 for f in "$REPO"/systemd/*.service; do subst "$f" > "$UNITS/$(basename "$f")"; done
 
 echo "→ KWin script (qısayol: $SHORTCUT)"
@@ -63,9 +67,14 @@ EOF
 
 echo "→ systemd enable + start"
 systemctl --user daemon-reload
-systemctl --user enable voice-dictate2 voice-dictate2-hotkey
+systemctl --user enable voice-dictate2
 systemctl --user restart voice-dictate2
-systemctl --user restart voice-dictate2-hotkey || true
+if [ "$HOTKEY" = 1 ]; then
+  systemctl --user enable voice-dictate2-hotkey
+  systemctl --user restart voice-dictate2-hotkey || true
+else
+  echo "   voice-dictate2-hotkey disabled qalır (qısayol başqa proqramdadır)"
+fi
 
 echo
 echo "Bitti. $SHORTCUT → danış → $SHORTCUT. Tray-də mikrofon ikonu görünməlidir."
